@@ -64,10 +64,13 @@ jobs:
             fi
             if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
               jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
-              # At least one of the repo's own CI jobs must have run and passed.
+              # At least one of the repo's own build/test jobs must have run and passed.
+              # Scanners (security, CodeQL, gitleaks, Semgrep, Socket, Dependabot) don't count:
+              # they pass without building or testing anything.
               if ! jq -e 'any(.[]; .bucket == "pass" and (.workflow // "") != ""
-                    and ((.workflow + " " + .name) | test("socket|dependabot"; "i") | not))' <<<"$checks" >/dev/null; then
-                echo "::error::No CI job of the repo itself passed (all skipped or external); leaving it for a human."
+                    and ((.workflow + " " + .name)
+                         | test("socket|dependabot|security|codeql|gitleaks|semgrep"; "i") | not))' <<<"$checks" >/dev/null; then
+                echo "::error::No build or test job of the repo itself passed (all skipped, external or scanners); leaving it for a human."
                 exit 1
               fi
               exit 0
