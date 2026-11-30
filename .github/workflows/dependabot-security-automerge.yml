@@ -1,0 +1,84 @@
+name: Dependabot security auto-merge
+
+# Contract: docs/security/dependabot-autofix.md (fsh-monorepo, DP3).
+# Approves and squash-merges a grouped Dependabot *security* update once every other check
+# on the PR is green, if no package moves a major version. Anything else stays for a human.
+# The org ruleset requires one approval but no status checks, so this job waits for the
+# checks itself. It refuses when no other check ran, or when none of them actually
+# succeeded (skipped-by-path and third-party scanners like Socket don't count).
+# Needs repo settings "Allow auto-merge" and "Allow GitHub Actions to create and approve
+# pull requests".
+
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-security-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  automerge:
+    # Both: Dependabot triggered this run (no human push) and authored the PR.
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest # github-runner: a few gh/jq calls, no build
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - id: gate
+        name: Only grouped security updates without a major bump
+        env:
+          GROUP: ${{ steps.meta.outputs.dependency-group }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+        run: |
+          echo "Group: ${GROUP:-none}; update type: ${UPDATE_TYPE:-unknown}; deps: $DEPS"
+          ok=true
+          if [[ "$GROUP" != "security-updates" ]]; then
+            echo "Not the security-updates group; leaving it alone."; ok=false
+          elif [[ "$UPDATE_TYPE" == "version-update:semver-major" || -z "$UPDATE_TYPE" ]]; then
+            echo "::warning::A major (or unknown) bump; leaving it for a human."; ok=false
+          fi
+          echo "ok=$ok" >>"$GITHUB_OUTPUT"
+
+      - name: Wait for the other checks to pass
+        if: steps.gate.outputs.ok == 'true'
+        env:
+          SELF: ${{ github.workflow }}
+        run: |
+          sleep 60 # let the CI workflows register their checks
+          for _ in $(seq 1 110); do
+            checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/dev/null || true)
+            checks=$(jq --arg self "$SELF" '[.[] | select(.workflow != $self)]' <<<"${checks:-[]}")
+            if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$checks" >/dev/null; then
+              echo "::error::A check failed; leaving the PR for a human."
+              jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              exit 1
+            fi
+            if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
+              jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              # At least one of the repo's own CI jobs must have run and passed.
+              if ! jq -e 'any(.[]; .bucket == "pass" and (.workflow // "") != ""
+                    and ((.workflow + " " + .name) | test("socket|dependabot"; "i") | not))' <<<"$checks" >/dev/null; then
+                echo "::error::No CI job of the repo itself passed (all skipped or external); leaving it for a human."
+                exit 1
+              fi
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::No CI checks finished in time (or the repo has no CI to gate on)."
+          exit 1
+
+      - name: Approve and enable auto-merge
+        if: steps.gate.outputs.ok == 'true'
+        run: |
+          gh pr review --approve "$PR_URL" --body "Security update, no major bump, CI green: auto-merging."
+          gh pr merge --auto --squash "$PR_URL"
