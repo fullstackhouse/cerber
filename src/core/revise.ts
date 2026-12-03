@@ -117,6 +117,13 @@ export function mergeConcurrentEdits(
     // turn ran has already moved the request on GitHub, so restoring the
     // pre-turn `null` would erase the only local record of where the PR went.
     handoff: current.handoff,
+    // Nor does it send or settle anything, and Send does not wait for a turn:
+    // the turn's copy predates a send, and folding it back would let the
+    // "already sent" guard pass the same review a second time.
+    sent: current.sent,
+    priorSends: current.priorSends,
+    calibration: current.calibration,
+    settledAt: current.settledAt,
   };
 }
 
