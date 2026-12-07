@@ -1,0 +1,123 @@
+name: DP3 fix PR auto-merge
+
+# Contract: docs/security/dependabot-autofix.md (fsh-monorepo, DP3).
+# Approves and squash-merges a DP3 fix-agent PR (`fix(deps): patch Dependabot security
+# alerts`) when it needs no human thought, which .github/scripts/dp3-fix-gate.mjs decides from
+# the diff: lockfiles and same-major overrides only, no package moving a major version, no new
+# package or download host. It also waits until the repo's own CI is green. Anything else stays
+# for the Lead.
+# pull_request_target runs this file and the gate script from the default branch, so the PR
+# can't change the rules it is judged by. Nothing from the PR is checked out or executed: the
+# gate reads its files through the API. Each run first withdraws the bot's earlier approval and
+# auto-merge, so a later push is never merged on an earlier commit's verdict.
+# Needs repo settings "Allow auto-merge" and "Allow GitHub Actions to create and approve
+# pull requests".
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read # gh pr checks reads check runs; without it the list comes back empty
+  statuses: read
+  actions: read # --json workflow reads each check's workflow run
+
+concurrency:
+  group: dp3-fix-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs on every PR event, whatever the title: a renamed PR must not keep an approval or
+  # auto-merge that an earlier commit earned. It only touches what this bot did: auto-merge a
+  # person turned on stays, and Dependabot PRs are left to their own workflow.
+  withdraw:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest # github-runner: two gh calls
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Withdraw any earlier approval (every push is judged afresh)
+        run: |
+          if [[ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')" == github-actions* ]]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id' |
+            while read -r id; do
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+                -f message="New commit; the DP3 gate checks it again." -f event=DISMISS >/dev/null
+            done
+
+  automerge:
+    needs: withdraw
+    if: >-
+      github.event.pull_request.title == 'fix(deps): patch Dependabot security alerts'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest # github-runner: gh/jq/node calls, no build
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - id: gate
+        name: Only lockfiles and same-major overrides
+        run: |
+          if node .github/scripts/dp3-fix-gate.mjs "$GITHUB_REPOSITORY" "$PR_NUMBER" "$HEAD_SHA"; then
+            echo "ok=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice::The change needs a human; leaving it for the Lead."
+            echo "ok=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Wait for the other checks to pass
+        if: steps.gate.outputs.ok == 'true'
+        env:
+          SELF: ${{ github.workflow }}
+        run: |
+          sleep 60 # let the CI workflows register their checks
+          for _ in $(seq 1 260); do # fix PRs run the full suite; allow ~2 h
+            # Exit 8 means "some checks pending"; anything else is an error worth seeing.
+            rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/tmp/checks.err) || rc=$?
+            if [[ $rc -ne 0 && $rc -ne 8 ]]; then
+              echo "::error::gh pr checks failed ($rc): $(cat /tmp/checks.err)"; exit 1
+            fi
+            checks=$(jq --arg self "$SELF" '[.[] | select(.workflow != $self)]' <<<"${checks:-[]}")
+            if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$checks" >/dev/null; then
+              echo "::error::A check failed; leaving the PR for the Lead."
+              jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              exit 1
+            fi
+            if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
+              jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              # At least one of the repo's own build/test jobs must have run and passed.
+              if ! jq -e 'any(.[]; .bucket == "pass" and (.workflow // "") != ""
+                    and ((.workflow + " " + .name)
+                         | test("socket|dependabot|security|codeql|gitleaks|semgrep"; "i") | not))' <<<"$checks" >/dev/null; then
+                echo "::error::No build or test job of the repo itself passed; leaving it for the Lead."
+                exit 1
+              fi
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::No CI checks finished in time (or the repo has no CI to gate on)."
+          exit 1
+
+      - name: Approve and enable auto-merge
+        if: steps.gate.outputs.ok == 'true'
+        run: |
+          gh pr review --approve "$PR_URL" --body "DP3 fix: lockfiles and same-major overrides only, CI green. Auto-merging."
+          gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
