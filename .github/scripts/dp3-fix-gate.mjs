@@ -4,7 +4,12 @@
 // PR needs no human thought. It never runs code from the PR: it reads file contents through
 // the GitHub API. Exit 0 = safe to auto-merge, 1 = leave it for the Lead, 2 = usage error.
 //
-//   node dp3-fix-gate.mjs <owner/repo> <pr-number> [head-sha]   (default: the PR's head now)
+//   node dp3-fix-gate.mjs [--agent-verified] <owner/repo> <pr-number> [head-sha]
+//   (head-sha defaults to the PR's head now)
+//
+// --agent-verified: the fix agent and a second agent found that the version moves change no
+// runtime behaviour (contract, Fix procedure step 6). It waives only the "new major" and "new
+// package" findings; every source, shape and file rule still applies.
 //
 // Safe means all of:
 // - every changed file is an npm-family lockfile or a package.json, modified (not added,
@@ -18,7 +23,11 @@
 //   `npm:` resolution of the same name and version; pnpm: integrity only), so the package
 //   manager's integrity check ties it to that exact release;
 // - no package gains a major version it didn't have (0.x: the minor counts as the major), no
-//   new package name appears, and no package goes down within a major.
+//   new package name appears, and no package goes down within a major. Exception (yarn berry
+//   and package-lock v2+, which record declared ranges and the repo's own manifests): a
+//   transitive package may gain a major or appear when no manifest of the repo names it, every
+//   range declared on it is met by a version in the lockfile, and each new version is asked for
+//   by one of those ranges, i.e. its dependents chose it in their own in-range release.
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
@@ -214,14 +223,190 @@ function versions(kind, text) {
   return map;
 }
 
+// ---------- semver ranges (just enough to read declared dependency ranges) ----------
+const partial = (s) => {
+  const m = s.match(/^v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([\w.]+))?$/);
+  if (!m) return null;
+  const n = [m[1], m[2], m[3]].map((x) => (x === undefined || /[xX*]/.test(x) ? null : +x));
+  const k = n.findIndex((x) => x === null);
+  return { n: n.map((x) => x ?? 0), k: k === -1 ? 3 : k, pre: m[4] || null };
+};
+const cmpP = (x, y) => {
+  for (let i = 0; i < 3; i++) if (x.n[i] !== y.n[i]) return x.n[i] - y.n[i];
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre < y.pre ? -1 : 1;
+};
+const bump = (p, i) => ({ n: p.n.map((x, j) => (j < i ? x : j === i ? x + 1 : 0)), pre: null });
+
+// One comparator ("^1.2", ">=0.5.0", "1.x") -> predicate on a parsed version, or null if unknown.
+function comparator(tok) {
+  if (tok === "*" || /^[xX]$/.test(tok)) return () => true;
+  const m = tok.match(/^(\^|~|>=|<=|>|<|=)?(.+)$/);
+  const p = m && partial(m[2]);
+  if (!p || (p.pre && p.k < 3)) return null;
+  const op = m[1] || "=";
+  const lo = { n: p.n, pre: p.pre };
+  const upper = p.k === 0 ? null : bump(p, p.k - 1); // exclusive bound of a partial version
+  const ge = (v) => cmpP(v, lo) >= 0;
+  if (op === "=") return p.k === 3 ? (v) => cmpP(v, lo) === 0 : (v) => ge(v) && (!upper || cmpP(v, upper) < 0);
+  if (op === "^") {
+    if (p.k === 0) return () => true;
+    const i = p.n[0] > 0 || p.k === 1 ? 0 : p.n[1] > 0 || p.k === 2 ? 1 : 2;
+    return (v) => ge(v) && cmpP(v, bump(p, i)) < 0;
+  }
+  if (op === "~") return p.k === 0 ? () => true : (v) => ge(v) && cmpP(v, bump(p, Math.min(p.k, 2) - 1)) < 0;
+  if (op === ">=") return ge;
+  if (op === ">") return p.k === 3 ? (v) => cmpP(v, lo) > 0 : upper ? (v) => cmpP(v, upper) >= 0 : () => false;
+  if (op === "<") return (v) => cmpP(v, lo) < 0;
+  return p.k === 3 ? (v) => cmpP(v, lo) <= 0 : upper ? (v) => cmpP(v, upper) < 0 : () => true; // <=
+}
+
+// Does `version` satisfy the declared `range`? null when the range is not a plain npm range
+// (aliases, git, patch:, hyphen ranges): callers treat that as "no".
+export function satisfies(range, version) {
+  let r = String(range).trim();
+  if (r.startsWith("npm:")) r = r.slice(4);
+  if (/[@:/#]|\s-\s/.test(r)) return null;
+  const v = parseVer(version);
+  if (!v) return null;
+  let known = true;
+  const ok = r.split("||").some((set) => {
+    const toks = set.trim().replace(/([<>=~^]+)\s+/g, "$1").split(/\s+/).filter(Boolean);
+    const preds = toks.map(comparator);
+    if (preds.some((p) => !p)) { known = false; return false; }
+    // A prerelease only matches a set that names a prerelease of the same x.y.z.
+    if (v.pre && !toks.some((t) => { const p = partial(t.replace(/^[<>=~^]+/, "")); return p && p.pre && cmpP({ n: p.n, pre: null }, { n: v.n, pre: null }) === 0; })) return false;
+    return preds.every((p) => p(v));
+  });
+  return ok ? true : known ? false : null;
+}
+
+// ---------- dependency graph ----------
+// Every registry entry with the ranges it declares, and the names the repo's own manifests list.
+// null when the lockfile doesn't record both: pnpm lists resolved versions, not ranges; yarn v1
+// doesn't say which entries are the repo's own.
+function lockGraph(kind, text) {
+  const direct = new Set();
+  const entries = [];
+  if (kind === "berry") {
+    let workspaces = 0;
+    for (const b of yarnBlocks(text)) {
+      const ws = /@workspace:/.test(b.header);
+      if (ws) workspaces++;
+      const deps = {};
+      const peers = {};
+      let section = null;
+      for (const l of b.body) {
+        const s = l.match(/^ {2}(\w+):$/);
+        if (s) { section = s[1]; continue; }
+        if (/^ {2}\S/.test(l)) { section = null; continue; }
+        const d = l.match(/^ {4}"?([^\s"]+?)"?: "?([^"]+?)"?$/);
+        if (!d) continue;
+        if (section === "dependencies" || section === "optionalDependencies") deps[d[1]] = d[2];
+        else if (section === "peerDependencies") peers[d[1]] = d[2];
+      }
+      if (ws || b.local) { for (const n of [...Object.keys(deps), ...Object.keys(peers)]) direct.add(n); continue; }
+      const res = b.resolution && parseBerryResolution(b.resolution);
+      entries.push({ name: res ? res.name : b.names[0], version: res ? res.version : b.version, deps, peers });
+    }
+    return workspaces ? { direct, entries } : null;
+  }
+  if (kind === "npm") {
+    const pkgs = JSON.parse(text).packages;
+    if (!pkgs) return null;
+    for (const [key, e] of Object.entries(pkgs)) {
+      if (e.link) continue;
+      if (!key.includes("node_modules/")) {
+        for (const sec of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+          for (const n of Object.keys(e[sec] || {})) direct.add(n);
+        }
+        continue;
+      }
+      entries.push({ name: npmName(key), version: e.version, integrity: e.integrity, deps: { ...e.dependencies, ...e.optionalDependencies }, peers: { ...e.peerDependencies } });
+    }
+    return { direct, entries };
+  }
+  return null;
+}
+
+const entrySig = (e) => stable([e.name, e.version, e.deps, e.peers]);
+const ranges = (m) => stable(Object.fromEntries(Object.entries(m || {}).map(([k, v]) => [k, String(v).replace(/^npm:/, "")])));
+
+// What the exception may rely on, or why it can't apply. The ranges must be the packages' real
+// ones: every entry the PR adds or changes has to declare exactly what its published manifest
+// on the public registry declares (opts.manifest), or a PR could invent a dependent to "choose"
+// anything. That manifest must also be the one the entry installs: package-lock entries carry
+// the tarball's integrity; for berry, opts.publicNpm(name) says whether the repo's .yarnrc sends
+// that name to public npm (a private registry's package could be squatted on npm).
+function exemptionContext(kind, before, after, opts) {
+  const g0 = lockGraph(kind, before);
+  const g1 = lockGraph(kind, after);
+  if (!g0 || !g1) return { why: "this lockfile format doesn't record declared ranges" };
+  const old = new Set(g0.entries.map(entrySig));
+  const unconfirmed = [];
+  for (const e of g1.entries) {
+    if (old.has(entrySig(e))) continue;
+    opts.need?.add(`${e.name}@${e.version}`);
+    const m = opts.manifest?.(e.name, e.version);
+    const same = kind === "npm" ? m?.dist?.integrity && m.dist.integrity === e.integrity : opts.publicNpm?.(e.name) === true;
+    if (!m || !same || ranges(e.deps) !== ranges({ ...m.dependencies, ...m.optionalDependencies }) || ranges(e.peers) !== ranges(m.peerDependencies)) {
+      unconfirmed.push(`${e.name}@${e.version}`);
+    }
+  }
+  if (unconfirmed.length) {
+    return { why: `the registry doesn't confirm the dependency lists of ${unconfirmed.slice(0, 5).join(", ")}${unconfirmed.length > 5 ? ` and ${unconfirmed.length - 5} more` : ""}` };
+  }
+  const asked = new Map();
+  const all = new Map();
+  const add = (map, n, r) => { if (!map.has(n)) map.set(n, []); map.get(n).push(r); };
+  const kept = new Set(g1.entries.map((e) => e.name));
+  // Only entries the repo's own manifests reach can ask for a package: an unreachable cycle of
+  // new entries is not anybody's choice.
+  const reach = new Set(g1.direct);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const e of g1.entries) {
+      if (!reach.has(e.name)) continue;
+      for (const n of Object.keys(e.deps)) if (!reach.has(n)) { reach.add(n); grew = true; }
+    }
+  }
+  // A dependent the PR drops entirely still has its say: its ranges come from the base lockfile.
+  const voters = [...g1.entries, ...g0.entries.filter((e) => !kept.has(e.name))];
+  for (const e of voters) {
+    for (const [n, r] of Object.entries(e.deps)) { add(all, n, r); if (kept.has(e.name) && reach.has(e.name)) add(asked, n, r); }
+    for (const [n, r] of Object.entries(e.peers)) add(all, n, r);
+  }
+  return { direct: new Set([...g0.direct, ...g1.direct]), asked, all };
+}
+
+// A new major (or a new package) is the choice of the packages that depend on it when: none of
+// the repo's manifests names it, every range declared on it (peers included) is met by a version
+// in the lockfile, so nothing was forced past a dependent's range, and each new version is asked
+// for by a dependency range. The risk is then the dependents' own in-range releases, which the
+// rest of the gate already admits.
+function chosenByDependents(ctx, name, present, added) {
+  if (!ctx.direct || ctx.direct.has(name)) return false;
+  const asked = ctx.asked.get(name) || [];
+  if (!asked.length) return false;
+  const sat = (r, v) => satisfies(r, v) === true;
+  return ctx.all.get(name).every((r) => [...present].some((v) => sat(r, v))) && added.every((v) => asked.some((r) => sat(r, v)));
+}
+
 function parseBerryResolution(r) {
   const m = r.replace(BUILTIN_PATCH, "").match(/^((?:@[^/@]+\/)?[^@]+)@(?:npm:([^:@]+)|patch:\1@npm%3A([^:@#]+)::version=[^&]+&hash=[0-9a-f]+)$/);
   return m ? { name: m[1], version: m[2] || m[3] } : null;
 }
 
 // ---------- checks ----------
-export function checkLockfile(file, before, after) {
+// opts.manifest(name, version): the published manifest, or null if unavailable; without it the
+// version-move exception never applies. opts.need collects the name@versions it would ask for.
+// problems.waivable holds the indexes of findings an agent review may waive (version moves).
+export function checkLockfile(file, before, after, opts = {}) {
   const problems = [];
+  Object.defineProperty(problems, "waivable", { value: new Set() });
+  const waivable = (msg) => { problems.waivable.add(problems.length); problems.push(msg); };
   const kind = lockKind(file, after);
   if (kind !== lockKind(file, before)) return [`${file}: lockfile format changed`];
 
@@ -257,6 +442,9 @@ export function checkLockfile(file, before, after) {
       }
     }
   } else if (kind === "npm") {
+    const own = (t) => Object.entries(JSON.parse(t).packages || {}).filter(([k]) => !k.includes("node_modules/"));
+    const ownBefore = new Map(own(before));
+    for (const [key, e] of own(after)) if (stable(ownBefore.get(key)) !== stable(e)) problems.push(`${file}: changed root or workspace entry "${key}"`);
     const old = npmPackages(before);
     for (const [key, e] of npmPackages(after)) {
       if (JSON.stringify(old.get(key)) === JSON.stringify(e)) continue;
@@ -272,8 +460,20 @@ export function checkLockfile(file, before, after) {
   const a = versions(kind, before);
   const b = versions(kind, after);
   if (b.size === 0 && after.trim()) problems.push(`${file}: could not read any packages`);
+  let ctx;
+  const chosen = (name, present, added) => {
+    ctx ??= exemptionContext(kind, before, after, opts);
+    if (ctx.why) { if (!notes.some((n) => n.includes(ctx.why))) notes.push(`${file}: version moves held because ${ctx.why}`); return false; }
+    return chosenByDependents(ctx, name, present, added);
+  };
+  const notes = [];
+  Object.defineProperty(problems, "notes", { value: notes });
   for (const [name, vs] of b) {
-    if (!a.has(name)) { problems.push(`${file}: new package ${name}@${[...vs].join(",")}`); continue; }
+    if (!a.has(name)) {
+      if (chosen(name, vs, [...vs])) { notes.push(`${file}: new transitive package ${name}@${[...vs].join(",")}, within its dependents' ranges`); continue; }
+      waivable(`${file}: new package ${name}@${[...vs].join(",")}`);
+      continue;
+    }
     const byMajor = (set) => {
       const m = new Map();
       for (const v of set) { const k = majorOf(v); if (!m.has(k)) m.set(k, []); m.get(k).push(v); }
@@ -281,7 +481,12 @@ export function checkLockfile(file, before, after) {
     };
     const was = byMajor(a.get(name));
     for (const [major, list] of byMajor(vs)) {
-      if (!was.has(major)) { problems.push(`${file}: ${name} moves to a new major (${[...a.get(name)].join(",")} -> ${list.join(",")})`); continue; }
+      if (!was.has(major)) {
+        const move = `${name} moves to a new major (${[...a.get(name)].join(",")} -> ${list.join(",")})`;
+        if (chosen(name, vs, list)) notes.push(`${file}: transitive ${move}, within its dependents' ranges`);
+        else waivable(`${file}: ${move}`);
+        continue;
+      }
       if (major.startsWith("?")) continue;
       const sort = (l) => [...l].sort(cmpVer);
       const [oldMin, oldMax] = [sort(was.get(major))[0], sort(was.get(major)).at(-1)];
@@ -324,11 +529,11 @@ export function checkManifest(file, before, after) {
   return problems;
 }
 
-export function checkFile(status, file, before, after) {
+export function checkFile(status, file, before, after, opts = {}) {
   const b = basename(file);
   if (status !== "modified") return [`${file}: ${status} (only modified files pass)`];
   try {
-    if (LOCKFILES.has(b)) return checkLockfile(file, before(), after());
+    if (LOCKFILES.has(b)) return checkLockfile(file, before(), after(), opts);
     if (b === "package.json") return checkManifest(file, before(), after());
     return [`${file}: not a lockfile or package.json`];
   } catch (e) {
@@ -337,10 +542,33 @@ export function checkFile(status, file, before, after) {
 }
 
 // ---------- CLI ----------
-function main() {
-  const [repo, pr, headArg] = process.argv.slice(2);
+// Published manifests from the public npm registry (a read; nothing is installed or run).
+async function fetchManifests(specs) {
+  const out = new Map();
+  const queue = [...specs];
+  const worker = async () => {
+    for (let spec = queue.pop(); spec; spec = queue.pop()) {
+      const at = spec.lastIndexOf("@");
+      const [name, version] = [spec.slice(0, at), spec.slice(at + 1)];
+      try {
+        const res = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2f")}/${encodeURIComponent(version)}`, { signal: AbortSignal.timeout(15000) });
+        const m = res.ok ? await res.json() : null;
+        out.set(spec, m && m.name === name && m.version === version ? m : null);
+      } catch {
+        out.set(spec, null);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 16 }, worker));
+  return out;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const agentVerified = args[0] === "--agent-verified";
+  const [repo, pr, headArg] = agentVerified ? args.slice(1) : args;
   if (!repo || !pr) {
-    console.error("usage: dp3-fix-gate.mjs <owner/repo> <pr-number> [head-sha]");
+    console.error("usage: dp3-fix-gate.mjs [--agent-verified] <owner/repo> <pr-number> [head-sha]");
     process.exit(2);
   }
   const gh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
@@ -352,26 +580,66 @@ function main() {
   const head = headArg || start.head.sha;
   const merged = start.merged_at != null; // lets the gate be replayed on merged PRs
   if (!merged && start.head.sha !== head) problems.push(`the PR head moved (${start.head.sha.slice(0, 7)} != ${head.slice(0, 7)})`);
-  const base = ghJson(["api", `repos/${repo}/compare/${start.base.ref}...${head}`]).merge_base_commit.sha;
+  // A merged PR's head is already in its base branch: replay it against the base it was opened on.
+  const baseRef = merged ? start.base.sha : start.base.ref;
+  const base = ghJson(["api", `repos/${repo}/compare/${baseRef}...${head}`]).merge_base_commit.sha;
   const files = gh(["api", "--paginate", `repos/${repo}/pulls/${pr}/files?per_page=100`, "--jq", ".[] | [.status, .filename] | @tsv"])
     .trim().split("\n").filter(Boolean).map((l) => l.split("\t"));
   if (files.length === 0) problems.push("the PR changes no files");
   if (files.length !== start.changed_files || files.length >= 3000) problems.push(`file list incomplete (${files.length} of ${start.changed_files})`);
 
-  const raw = (path, ref) => () =>
-    gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${encodeURIComponent(path).replaceAll("%2F", "/")}?ref=${ref}`]);
-  for (const [status, file] of files) problems.push(...checkFile(status, file, raw(file, base), raw(file, head)));
+  const cache = new Map();
+  const raw = (path, ref) => () => {
+    const key = `${ref}:${path}`;
+    if (!cache.has(key)) {
+      cache.set(key, gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${encodeURIComponent(path).replaceAll("%2F", "/")}?ref=${ref}`]));
+    }
+    return cache.get(key);
+  };
+  // Which names a berry project sends to public npm, from the base branch's .yarnrc.yml files
+  // (repo root and the lockfile's directory): any other registry, default or per scope, is private.
+  const yarnrc = (path) => { try { return raw(path, base)(); } catch { return ""; } };
+  const publicNpm = (file) => {
+    const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/") + 1) : "";
+    const rcs = [...new Set([".yarnrc.yml", `${dir}.yarnrc.yml`])].map(yarnrc).join("\n");
+    const PUBLIC = /^["']?https:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?["']?$/;
+    const server = [...rcs.matchAll(/^npmRegistryServer:\s*(\S+)/gm)].map((m) => m[1]);
+    if (server.some((u) => !PUBLIC.test(u))) return () => false;
+    const scopes = new Set([...rcs.matchAll(/^ {2}["']?([\w.-]+)["']?:\s*$/gm)].map((m) => `@${m[1].replace(/^@/, "")}/`));
+    if (/^npm(Scopes|Registries):/m.test(rcs) && !/^npmScopes:/m.test(rcs)) return () => false; // unknown shape
+    return (name) => ![...scopes].some((s) => name.startsWith(s));
+  };
+  // First pass learns which published manifests the version-move exception needs; second decides.
+  const need = new Set();
+  for (const [status, file] of files) checkFile(status, file, raw(file, base), raw(file, head), { need });
+  const manifests = await fetchManifests(need);
+  const notes = [];
+  const waivable = [];
+  for (const [status, file] of files) {
+    const found = checkFile(status, file, raw(file, base), raw(file, head), { manifest: (n, v) => manifests.get(`${n}@${v}`), publicNpm: publicNpm(file) });
+    found.forEach((p, i) => (agentVerified && found.waivable?.has(i) ? waivable : problems).push(p));
+    notes.push(...(found.notes || []));
+  }
+  for (const p of waivable) notes.push(`agent-verified: ${p}`);
 
   if (!merged && prInfo().head.sha !== head) problems.push("the PR head moved while checking");
 
   console.log(`${repo}#${pr} head ${head.slice(0, 7)} base ${base.slice(0, 7)}: ${files.length} files`);
+  for (const n of notes.slice(0, 50)) console.log(`note: ${n}`);
   if (problems.length) {
     console.log(`NEEDS A HUMAN (${problems.length}):`);
     for (const p of problems.slice(0, 50)) console.log(`- ${p}`);
     if (problems.length > 50) console.log(`- ... and ${problems.length - 50} more`);
     process.exit(1);
   }
-  console.log("OK: lockfiles and same-major overrides only, registry tarballs only");
+  console.log(waivable.length
+    ? "OK: lockfiles and plain-range overrides only, registry tarballs only; version moves verified by the agents"
+    : "OK: lockfiles and plain-range overrides only, registry tarballs only, version moves only where dependents chose them");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(2);
+  });
+}
