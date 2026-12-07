@@ -3,9 +3,12 @@ name: DP3 fix PR auto-merge
 # Contract: docs/security/dependabot-autofix.md (fsh-monorepo, DP3).
 # Approves and squash-merges a DP3 fix-agent PR (`fix(deps): patch Dependabot security
 # alerts`) when it needs no human thought, which .github/scripts/dp3-fix-gate.mjs decides from
-# the diff: lockfiles and same-major overrides only, no package moving a major version, no new
-# package or download host. It also waits until the repo's own CI is green. Anything else stays
-# for the Lead.
+# the diff: lockfiles and plain-range overrides only, registry tarballs only, and no package
+# moving a major version or appearing unless its dependents chose it. It also waits until the
+# repo's own CI is green. A `dp3-agent-verified` label waives only the major/new-package
+# findings, and only for a head commit that a repo admin or maintainer (the fix agent's account)
+# named in an unedited `## DP3 impact review` comment, after two agents found no runtime change.
+# Every push removes the label. Anything else stays for the Lead.
 # pull_request_target runs this file and the gate script from the default branch, so the PR
 # can't change the rules it is judged by. Nothing from the PR is checked out or executed: the
 # gate reads its files through the API. Each run first withdraws the bot's earlier approval and
@@ -15,7 +18,7 @@ name: DP3 fix PR auto-merge
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, labeled]
 
 permissions:
   contents: write
@@ -42,7 +45,12 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
       - name: Withdraw any earlier approval (every push is judged afresh)
+        env:
+          PUSHED: ${{ github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'dp3-agent-verified') }}
         run: |
+          if [[ "$PUSHED" == true ]]; then # the agents verified an earlier commit, not this one
+            gh pr edit "$PR_URL" --remove-label dp3-agent-verified
+          fi
           if [[ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')" == github-actions* ]]; then
             gh pr merge --disable-auto "$PR_URL"
           fi
@@ -72,10 +80,30 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - id: gate
-        name: Only lockfiles and same-major overrides
+      - id: verified
+        name: Agent verification of this exact commit
+        if: contains(github.event.pull_request.labels.*.name, 'dp3-agent-verified') && github.event.action != 'synchronize'
         run: |
-          if node .github/scripts/dp3-fix-gate.mjs "$GITHUB_REPOSITORY" "$PR_NUMBER" "$HEAD_SHA"; then
+          # Only an unedited review comment that names this head SHA counts, so neither a later
+          # push nor someone else's edit inherits it; and only from an admin or maintainer.
+          authors=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.created_at == .updated_at and (.body | startswith("## DP3 impact review"))
+                                and (.body | contains("head: " + env.HEAD_SHA))) | .user.login' | sort -u)
+          for author in $authors; do
+            role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$author/permission" --jq .role_name) || continue
+            if [[ "$role" == admin || "$role" == maintain ]]; then
+              echo "flag=--agent-verified" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No admin's or maintainer's DP3 impact review names $HEAD_SHA; version moves stay for the Lead."
+
+      - id: gate
+        name: Only lockfiles and plain-range overrides
+        env:
+          FLAG: ${{ steps.verified.outputs.flag }}
+        run: |
+          if node .github/scripts/dp3-fix-gate.mjs ${FLAG:+"$FLAG"} "$GITHUB_REPOSITORY" "$PR_NUMBER" "$HEAD_SHA"; then
             echo "ok=true" >>"$GITHUB_OUTPUT"
           else
             echo "::notice::The change needs a human; leaving it for the Lead."
@@ -118,6 +146,8 @@ jobs:
 
       - name: Approve and enable auto-merge
         if: steps.gate.outputs.ok == 'true'
+        env:
+          FLAG: ${{ steps.verified.outputs.flag }}
         run: |
-          gh pr review --approve "$PR_URL" --body "DP3 fix: lockfiles and same-major overrides only, CI green. Auto-merging."
+          gh pr review --approve "$PR_URL" --body "DP3 fix: the gate passed${FLAG:+ (majors verified by the agents)}, CI green. Auto-merging."
           gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
