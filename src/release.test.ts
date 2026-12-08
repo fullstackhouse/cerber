@@ -361,8 +361,8 @@ describe("the release workflow", () => {
     const at = (pattern: RegExp): number => commands.findIndex((line) => pattern.test(line));
     expect(at(/git tag --points-at HEAD/), "it publishes the version tagged on this commit").toBeGreaterThanOrEqual(0);
     expect(
-      at(/git tag --list 'v\[0-9\]\*' \| sort -V \| tail -1/),
-      "it skips a tag that is not the newest, or a re-run moves npm's `latest` back; see .releaserc.md",
+      at(/npm view "\$name" dist-tags\.latest/),
+      "it skips a version older than npm's `latest`, or a re-run moves `latest` back; see .releaserc.md",
     ).toBeGreaterThanOrEqual(0);
     expect(at(/npm view /), "it skips a version npm already has, so a re-run can recover").toBeGreaterThanOrEqual(0);
     expect(at(/npm view /), "the registry check must come before the publish").toBeLessThan(at(/^npm publish$/));
