@@ -63,12 +63,10 @@ describe("release config", () => {
     ).toEqual(["branches", "plugins"]);
   });
 
-  it("runs only plugins that write no branch, npm before github", () => {
+  it("runs only plugins that write no branch", () => {
     // An allowlist rather than a ban on `@semantic-release/git`, because it is
     // not the only way back to the outage: `@semantic-release/exec` can run its
     // own `git push`, and a fork or shared config can arrive under any name.
-    // The order is load-bearing too — `.releaserc.md`'s recovery reasons from
-    // npm publishing before the GitHub release, which is this array, not code.
     expect(
       releaserc.plugins.map(pluginName),
       "a new release plugin must be checked for whether it pushes a branch; see .releaserc.md",
@@ -150,10 +148,10 @@ describe("the sentinel version", () => {
   });
 
   it("allows a publish once the version is real, as it is in CI", () => {
-    // @semantic-release/npm writes the version in `prepare`, before `publish`,
-    // so this is the state every real release reaches the guard in — and the
-    // direction that matters most, because getting it wrong blocks releases
-    // rather than letting one through. The guard resolves the manifest relative
+    // The release job's publish step writes the tagged version before
+    // `npm publish`, so this is the state every real release reaches the
+    // guard in — and the direction that matters most, because getting it
+    // wrong blocks releases rather than letting one through. The guard resolves the manifest relative
     // to itself, so the fixture mirrors the layout rather than the path.
     const dir = mkdtempSync(join(tmpdir(), "cerber-publish-guard-"));
     try {
@@ -209,14 +207,22 @@ describe("the sentinel version", () => {
   });
 });
 
-type Step = { uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
+type Step = {
+  uses?: string;
+  run?: string;
+  if?: unknown;
+  "continue-on-error"?: unknown;
+  with?: Record<string, unknown>;
+  env?: Record<string, unknown>;
+};
 type Job = {
+  env?: Record<string, unknown>;
   concurrency?: string | { group?: string; "cancel-in-progress"?: boolean };
   "timeout-minutes"?: number;
   steps?: Step[];
   secrets?: unknown;
 };
-type Workflow = { jobs?: Record<string, Job | undefined> };
+type Workflow = { env?: Record<string, unknown>; jobs?: Record<string, Job | undefined> };
 
 /**
  * The config file was never the only way to undo this. These read the workflow
@@ -278,14 +284,14 @@ describe("the release workflow", () => {
 
   it("hands the checkout no credential of its own", () => {
     // The checkout is the step whose credential would outlive it and enable the
-    // push. `persist-credentials: false` is the hardening, not a credential, so
-    // it is allowed — but `true`, a `token:` or an `ssh-key:` are not.
+    // push. A `token:` or an `ssh-key:` would hand it a stored one. And
+    // `persist-credentials` stays at its default: the step pushes `release`
+    // with the job's own GITHUB_TOKEN that the checkout persists, so `false`
+    // would fail every release at that push.
     const checkouts = (release?.steps ?? []).filter((step) => /actions\/checkout/.test(step.uses ?? ""));
     expect(checkouts.length, "the release job must still check out the repo").toBe(1);
-    const given = Object.entries(checkouts[0]?.with ?? {}).filter(
-      ([key, value]) =>
-        /^(token|ssh-key|password)$/i.test(key) ||
-        (/^persist-credentials$/i.test(key) && value !== false && value !== "false"),
+    const given = Object.entries(checkouts[0]?.with ?? {}).filter(([key]) =>
+      /^(token|ssh-key|password|persist-credentials)$/i.test(key),
     );
     expect(
       given.map(([key]) => key),
@@ -302,9 +308,69 @@ describe("the release workflow", () => {
       .map((step) => step.run)
       .filter((run): run is string => !!run && /(?<![@/\w-])semantic-release\b/.test(run));
     expect(invocations.length, "the release step must still invoke semantic-release").toBe(1);
-    expect(invocations[0]?.trim(), "a CLI flag overrides .releaserc.json; see .releaserc.md").toMatch(
-      /^(pnpm exec|npx|yarn) semantic-release$/,
+    // The step is a script that fast-forwards `release` first, so check the
+    // line that runs semantic-release, not the whole block.
+    const lines = (invocations[0] ?? "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /(?<![@/\w-])semantic-release\b/.test(line) && !line.startsWith("#"));
+    expect(lines, "a CLI flag overrides .releaserc.json; see .releaserc.md").toEqual([
+      "GITHUB_REF=refs/heads/release pnpm exec semantic-release",
+    ]);
+  });
+
+  it("releases from the release branch it fast-forwards", () => {
+    // semantic-release only releases its branch's tip, and refuses a checkout
+    // behind the remote, so releasing from main skipped every run a merge
+    // overtook. The job pushes `release` to the commit CI passed and releases
+    // from there; env-ci reads the branch from GITHUB_REF, which says main on
+    // this push, hence the override checked above.
+    expect(releaserc.branches, "semantic-release must release from `release`; see .releaserc.md").toEqual([
+      "release",
+    ]);
+    const run = (release?.steps ?? []).map((step) => step.run ?? "").join("\n");
+    expect(run, "the job must fast-forward `release` to the commit CI passed").toContain(
+      'git push --quiet origin "$GITHUB_SHA:refs/heads/release"',
     );
+  });
+
+  it("publishes to npm in its own step, under the run's own GITHUB_REF", () => {
+    // npm builds the provenance statement's source ref from GITHUB_REF. Inside
+    // semantic-release that is the override, refs/heads/release, while the
+    // OIDC certificate says refs/heads/main, and npmjs rejects the mismatch
+    // (E422). So semantic-release must not publish, and the step that does
+    // must not see the override.
+    const npm = releaserc.plugins.find((p) => pluginName(p) === "@semantic-release/npm");
+    expect(
+      Array.isArray(npm) ? (npm[1] as { npmPublish?: unknown } | undefined)?.npmPublish : undefined,
+      "semantic-release would publish under GITHUB_REF=refs/heads/release; see .releaserc.md",
+    ).toBe(false);
+    const steps = release?.steps ?? [];
+    const releaseAt = steps.findIndex((step) => /(?<![@/\w-])semantic-release\b/.test(step.run ?? ""));
+    const publishAt = steps.findIndex((step) => /^\s*npm publish\s*$/m.test(step.run ?? ""));
+    expect(publishAt, "a step after semantic-release must run `npm publish`").toBeGreaterThan(releaseAt);
+    expect(releaseAt).toBeGreaterThanOrEqual(0);
+    const publish = steps[publishAt];
+    expect(publish?.if, "a publish that can be skipped silently ships nothing").toBeUndefined();
+    expect(publish?.["continue-on-error"], "a failed publish must turn the run red").toBeUndefined();
+    // Shell comments survive YAML parsing, so read only the commands.
+    const commands = (publish?.run ?? "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+    const at = (pattern: RegExp): number => commands.findIndex((line) => pattern.test(line));
+    expect(at(/git tag --points-at HEAD/), "it publishes the version tagged on this commit").toBeGreaterThanOrEqual(0);
+    expect(
+      at(/npm view "\$name" dist-tags\.latest/),
+      "it skips a version older than npm's `latest`, or a re-run moves `latest` back; see .releaserc.md",
+    ).toBeGreaterThanOrEqual(0);
+    expect(at(/npm view /), "it skips a version npm already has, so a re-run can recover").toBeGreaterThanOrEqual(0);
+    expect(at(/npm view /), "the registry check must come before the publish").toBeLessThan(at(/^npm publish$/));
+    const refSetters = [workflow.env, release?.env, publish?.env].flatMap((env) =>
+      Object.keys(env ?? {}).filter((key) => /^GITHUB_REF$/i.test(key)),
+    );
+    expect(refSetters, "the publish must see the run's own GITHUB_REF").toEqual([]);
+    expect(publish?.run ?? "", "the publish must see the run's own GITHUB_REF").not.toMatch(/GITHUB_REF/);
   });
 
   it("serialises releases rather than racing them", () => {
