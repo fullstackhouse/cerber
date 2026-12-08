@@ -5,11 +5,11 @@
  * `--ignore-scripts` and publishing a pre-built tarball both go around it.
  *
  * The committed version is the sentinel `0.0.0-development` (see
- * `.releaserc.md`). In CI that is already gone by the time this runs —
- * `@semantic-release/npm` writes the real version in `prepare`, before
- * `publish` — so this only ever fires for a publish from a working tree, where
- * it would otherwise put `0.0.0-development` on the registry under the `latest`
- * tag. npm versions are permanent, and `latest` is what every default install
+ * `.releaserc.md`). In CI that is already gone by the time this runs — the
+ * release job's publish step writes the tagged version with `npm version`
+ * before `npm publish` — so this only ever fires for a publish from a working
+ * tree, where it would otherwise put `0.0.0-development` on the registry under
+ * the `latest` tag. npm versions are permanent, and `latest` is what every default install
  * follows.
  *
  * Before the sentinel existed this mistake failed by itself: the manifest held

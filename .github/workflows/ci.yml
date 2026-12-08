@@ -32,9 +32,10 @@ jobs:
       - run: pnpm build
 
   # Every green merge to main releases: semantic-release reads the conventional
-  # commits since the last tag, bumps the version, tags, writes the GitHub
-  # release notes, and publishes to npm over OIDC. Commits that change nothing
-  # users can see (chore/docs/refactor/test) release nothing.
+  # commits since the last tag, bumps the version, tags and writes the GitHub
+  # release notes, then the next step publishes that version to npm over OIDC.
+  # Commits that change nothing users can see (chore/docs/refactor/test)
+  # release nothing.
   #
   # It releases from the `release` branch, not main. semantic-release only
   # releases its branch's tip and refuses a checkout behind the remote, so
@@ -116,10 +117,34 @@ jobs:
           fi
           git checkout --quiet -B release "$GITHUB_SHA"
           git push --quiet origin "$GITHUB_SHA:refs/heads/release"
-          # env-ci reads the branch from GITHUB_REF, which says main on this push.
+          # env-ci reads the branch from GITHUB_REF, which says main on this
+          # push. semantic-release writes the version into package.json, tags
+          # and writes the GitHub release; it does not publish
+          # (`npmPublish: false`), see the next step.
           GITHUB_REF=refs/heads/release pnpm exec semantic-release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # npm builds the provenance statement's source ref from GITHUB_REF, and
+      # npmjs rejects a statement whose ref differs from the signing
+      # certificate's, which is this run's refs/heads/main (E422). So npm
+      # publishes here, with the run's own GITHUB_REF. The version comes from
+      # the release tag on this commit, not from package.json, so a re-run
+      # after a failed publish publishes the version it tagged.
+      - name: Publish to npm
+        run: |
+          set -euo pipefail
+          tag="$(git tag --points-at HEAD --list 'v[0-9]*' | sort -V | tail -1)"
+          if [ -z "$tag" ]; then
+            echo "Nothing was released, so nothing to publish."
+            exit 0
+          fi
+          version="${tag#v}"
+          if npm view "$(node -p 'require("./package.json").name')@${version}" version >/dev/null 2>&1; then
+            echo "${version} is already on npm."
+            exit 0
+          fi
+          npm version "$version" --no-git-tag-version --allow-same-version
+          npm publish
 
   # Every non-draft PR from this repo publishes what it would ship, so a reviewer
   # can run it: <last tag>-pr.<N>.<sha> under dist-tag pr-<N>. Fork PRs get no

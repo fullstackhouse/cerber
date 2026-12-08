@@ -63,12 +63,10 @@ describe("release config", () => {
     ).toEqual(["branches", "plugins"]);
   });
 
-  it("runs only plugins that write no branch, npm before github", () => {
+  it("runs only plugins that write no branch", () => {
     // An allowlist rather than a ban on `@semantic-release/git`, because it is
     // not the only way back to the outage: `@semantic-release/exec` can run its
     // own `git push`, and a fork or shared config can arrive under any name.
-    // The order is load-bearing too — `.releaserc.md`'s recovery reasons from
-    // npm publishing before the GitHub release, which is this array, not code.
     expect(
       releaserc.plugins.map(pluginName),
       "a new release plugin must be checked for whether it pushes a branch; see .releaserc.md",
@@ -150,10 +148,10 @@ describe("the sentinel version", () => {
   });
 
   it("allows a publish once the version is real, as it is in CI", () => {
-    // @semantic-release/npm writes the version in `prepare`, before `publish`,
-    // so this is the state every real release reaches the guard in — and the
-    // direction that matters most, because getting it wrong blocks releases
-    // rather than letting one through. The guard resolves the manifest relative
+    // The release job's publish step writes the tagged version before
+    // `npm publish`, so this is the state every real release reaches the
+    // guard in — and the direction that matters most, because getting it
+    // wrong blocks releases rather than letting one through. The guard resolves the manifest relative
     // to itself, so the fixture mirrors the layout rather than the path.
     const dir = mkdtempSync(join(tmpdir(), "cerber-publish-guard-"));
     try {
@@ -211,12 +209,13 @@ describe("the sentinel version", () => {
 
 type Step = { uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
 type Job = {
+  env?: Record<string, unknown>;
   concurrency?: string | { group?: string; "cancel-in-progress"?: boolean };
   "timeout-minutes"?: number;
   steps?: Step[];
   secrets?: unknown;
 };
-type Workflow = { jobs?: Record<string, Job | undefined> };
+type Workflow = { env?: Record<string, unknown>; jobs?: Record<string, Job | undefined> };
 
 /**
  * The config file was never the only way to undo this. These read the workflow
@@ -326,6 +325,31 @@ describe("the release workflow", () => {
     expect(run, "the job must fast-forward `release` to the commit CI passed").toContain(
       'git push --quiet origin "$GITHUB_SHA:refs/heads/release"',
     );
+  });
+
+  it("publishes to npm in its own step, under the run's own GITHUB_REF", () => {
+    // npm builds the provenance statement's source ref from GITHUB_REF. Inside
+    // semantic-release that is the override, refs/heads/release, while the
+    // OIDC certificate says refs/heads/main, and npmjs rejects the mismatch
+    // (E422). So semantic-release must not publish, and the step that does
+    // must not see the override.
+    const npm = releaserc.plugins.find((p) => pluginName(p) === "@semantic-release/npm");
+    expect(
+      Array.isArray(npm) ? (npm[1] as { npmPublish?: unknown } | undefined)?.npmPublish : undefined,
+      "semantic-release would publish under GITHUB_REF=refs/heads/release; see .releaserc.md",
+    ).toBe(false);
+    const steps = release?.steps ?? [];
+    const releaseAt = steps.findIndex((step) => /(?<![@/\w-])semantic-release\b/.test(step.run ?? ""));
+    const publishAt = steps.findIndex((step) => /^\s*npm publish\s*$/m.test(step.run ?? ""));
+    expect(publishAt, "a step after semantic-release must run `npm publish`").toBeGreaterThan(releaseAt);
+    expect(releaseAt).toBeGreaterThanOrEqual(0);
+    const publish = steps[publishAt];
+    expect(publish?.run, "it publishes the version tagged on this commit").toContain("git tag --points-at HEAD");
+    const refSetters = [workflow.env, release?.env, publish?.env].flatMap((env) =>
+      Object.keys(env ?? {}).filter((key) => /^GITHUB_REF$/i.test(key)),
+    );
+    expect(refSetters, "the publish must see the run's own GITHUB_REF").toEqual([]);
+    expect(publish?.run ?? "", "the publish must see the run's own GITHUB_REF").not.toMatch(/GITHUB_REF/);
   });
 
   it("serialises releases rather than racing them", () => {
