@@ -40,15 +40,15 @@ jobs:
   # releases its branch's tip and refuses a checkout behind the remote, so
   # releasing from main skipped every run a merge overtook, and under steady
   # merging nothing released. Each green run fast-forwards `release` to the
-  # commit it tested instead, so only commits CI passed are released and no
-  # green run is lost. A run whose commit `release` already contains releases
+  # commit it tested instead, so only commits CI passed are released and a
+  # merge during a run no longer skips it. A run whose commit `release` already contains releases
   # nothing: the newer green commit's run released it too. If `release` ever
   # diverges from main (main rewritten), the push fails: delete `release` and
   # re-run.
   #
   # Nothing here pushes to main, which is why the job's own GITHUB_TOKEN is
   # enough. It pushes `release` (a fast-forward to a commit already on main;
-  # no ruleset covers that branch), the tag, and a note under
+  # no ruleset may require anything of that branch), the tag, and a note under
   # refs/notes/semantic-release-* that records the release channel. The
   # GitHub release and the npm publish are an API call and an OIDC exchange.
   # The ruleset on main requires a pull request, and Actions cannot be excused —
@@ -67,8 +67,9 @@ jobs:
     # between its tag push and its publish leaves the tag standing with nothing
     # behind it, which is the state here that needs a human judgement;
     # `.releaserc.md` has the recovery. Note this serialises rather than queues: Actions keeps
-    # one run pending per group and cancels an older *pending* one, which is
-    # safe because whichever run survives releases every commit since the tag.
+    # one run pending per group and cancels the pending one when another
+    # queues. If the cancelled one was the newer commit's, its changes release
+    # with the next green merge (or re-run its CI to release them now).
     concurrency:
       group: release
       cancel-in-progress: false

@@ -278,14 +278,14 @@ describe("the release workflow", () => {
 
   it("hands the checkout no credential of its own", () => {
     // The checkout is the step whose credential would outlive it and enable the
-    // push. `persist-credentials: false` is the hardening, not a credential, so
-    // it is allowed — but `true`, a `token:` or an `ssh-key:` are not.
+    // push. A `token:` or an `ssh-key:` would hand it a stored one. And
+    // `persist-credentials` stays at its default: the step pushes `release`
+    // with the job's own GITHUB_TOKEN that the checkout persists, so `false`
+    // would fail every release at that push.
     const checkouts = (release?.steps ?? []).filter((step) => /actions\/checkout/.test(step.uses ?? ""));
     expect(checkouts.length, "the release job must still check out the repo").toBe(1);
-    const given = Object.entries(checkouts[0]?.with ?? {}).filter(
-      ([key, value]) =>
-        /^(token|ssh-key|password)$/i.test(key) ||
-        (/^persist-credentials$/i.test(key) && value !== false && value !== "false"),
+    const given = Object.entries(checkouts[0]?.with ?? {}).filter(([key]) =>
+      /^(token|ssh-key|password|persist-credentials)$/i.test(key),
     );
     expect(
       given.map(([key]) => key),
