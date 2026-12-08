@@ -207,7 +207,14 @@ describe("the sentinel version", () => {
   });
 });
 
-type Step = { uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
+type Step = {
+  uses?: string;
+  run?: string;
+  if?: unknown;
+  "continue-on-error"?: unknown;
+  with?: Record<string, unknown>;
+  env?: Record<string, unknown>;
+};
 type Job = {
   env?: Record<string, unknown>;
   concurrency?: string | { group?: string; "cancel-in-progress"?: boolean };
@@ -344,7 +351,21 @@ describe("the release workflow", () => {
     expect(publishAt, "a step after semantic-release must run `npm publish`").toBeGreaterThan(releaseAt);
     expect(releaseAt).toBeGreaterThanOrEqual(0);
     const publish = steps[publishAt];
-    expect(publish?.run, "it publishes the version tagged on this commit").toContain("git tag --points-at HEAD");
+    expect(publish?.if, "a publish that can be skipped silently ships nothing").toBeUndefined();
+    expect(publish?.["continue-on-error"], "a failed publish must turn the run red").toBeUndefined();
+    // Shell comments survive YAML parsing, so read only the commands.
+    const commands = (publish?.run ?? "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+    const at = (pattern: RegExp): number => commands.findIndex((line) => pattern.test(line));
+    expect(at(/git tag --points-at HEAD/), "it publishes the version tagged on this commit").toBeGreaterThanOrEqual(0);
+    expect(
+      at(/git tag --list 'v\[0-9\]\*' \| sort -V \| tail -1/),
+      "it skips a tag that is not the newest, or a re-run moves npm's `latest` back; see .releaserc.md",
+    ).toBeGreaterThanOrEqual(0);
+    expect(at(/npm view /), "it skips a version npm already has, so a re-run can recover").toBeGreaterThanOrEqual(0);
+    expect(at(/npm view /), "the registry check must come before the publish").toBeLessThan(at(/^npm publish$/));
     const refSetters = [workflow.env, release?.env, publish?.env].flatMap((env) =>
       Object.keys(env ?? {}).filter((key) => /^GITHUB_REF$/i.test(key)),
     );
