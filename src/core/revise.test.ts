@@ -388,6 +388,57 @@ describe("mergeConcurrentEdits", () => {
     expect(merged.handoff).toEqual(handed);
   });
 
+  it("does not undo a send that landed while the turn ran", () => {
+    // Send does not wait for a turn. Restoring the turn's pre-send `null`
+    // would leave `status: "sent"` with no `sent`, and the "already sent"
+    // guard would let the same review go to GitHub a second time.
+    const b = before();
+    const { artifact: after } = applyRevisions(b, [
+      { kind: "comment-edit", commentId: "c1", body: "The turn's rewrite." },
+    ]);
+    const sent = { at: "2026-08-21T11:00:00.000Z", event: "APPROVE" as const, url: "https://github.com/o/r/pull/1#pullrequestreview-2", auto: false };
+    const priorSends = [{ at: "2026-08-20T09:00:00.000Z", event: "COMMENT" as const, url: "https://github.com/o/r/pull/1#pullrequestreview-1", auto: false }];
+    const calibration = {
+      aiRecommendation: "approve" as const,
+      aiConfidence: 70,
+      sentEvent: "APPROVE" as const,
+      aiCommentsTotal: 1,
+      aiCommentsDropped: 0,
+      aiCommentsEdited: 0,
+      userCommentsAdded: 0,
+    };
+    const current = artifact({
+      status: "sent",
+      sent,
+      priorSends,
+      calibration,
+      comments: [comment({ id: "c1" })],
+    });
+    const merged = mergeConcurrentEdits(b, after, current);
+    expect(merged.status).toBe("sent");
+    expect(merged.sent).toEqual(sent);
+    expect(merged.priorSends).toEqual(priorSends);
+    expect(merged.calibration).toEqual(calibration);
+  });
+
+  it("keeps the settledAt of a review marked reviewed while the turn ran", () => {
+    // The stamp travels with the status: the fold already keeps the user's
+    // `reviewed`, and without its date the poll cannot tell which side of the
+    // settle a later review request falls on.
+    const b = before();
+    const { artifact: after } = applyRevisions(b, [
+      { kind: "comment-edit", commentId: "c1", body: "The turn's rewrite." },
+    ]);
+    const current = artifact({
+      status: "reviewed",
+      settledAt: "2026-08-21T10:05:00.000Z",
+      comments: [comment({ id: "c1" })],
+    });
+    const merged = mergeConcurrentEdits(b, after, current);
+    expect(merged.status).toBe("reviewed");
+    expect(merged.settledAt).toBe("2026-08-21T10:05:00.000Z");
+  });
+
   it("takes the turn's rewrite when the user did not touch it", () => {
     const b = before();
     const { artifact: after } = applyRevisions(b, [
