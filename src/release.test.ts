@@ -302,8 +302,29 @@ describe("the release workflow", () => {
       .map((step) => step.run)
       .filter((run): run is string => !!run && /(?<![@/\w-])semantic-release\b/.test(run));
     expect(invocations.length, "the release step must still invoke semantic-release").toBe(1);
-    expect(invocations[0]?.trim(), "a CLI flag overrides .releaserc.json; see .releaserc.md").toMatch(
-      /^(pnpm exec|npx|yarn) semantic-release$/,
+    // The step is a script that fast-forwards `release` first, so check the
+    // line that runs semantic-release, not the whole block.
+    const lines = (invocations[0] ?? "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /(?<![@/\w-])semantic-release\b/.test(line) && !line.startsWith("#"));
+    expect(lines, "a CLI flag overrides .releaserc.json; see .releaserc.md").toEqual([
+      "GITHUB_REF=refs/heads/release pnpm exec semantic-release",
+    ]);
+  });
+
+  it("releases from the release branch it fast-forwards", () => {
+    // semantic-release only releases its branch's tip, and refuses a checkout
+    // behind the remote, so releasing from main skipped every run a merge
+    // overtook. The job pushes `release` to the commit CI passed and releases
+    // from there; env-ci reads the branch from GITHUB_REF, which says main on
+    // this push, hence the override checked above.
+    expect(releaserc.branches, "semantic-release must release from `release`; see .releaserc.md").toEqual([
+      "release",
+    ]);
+    const run = (release?.steps ?? []).map((step) => step.run ?? "").join("\n");
+    expect(run, "the job must fast-forward `release` to the commit CI passed").toContain(
+      'git push --quiet origin "$GITHUB_SHA:refs/heads/release"',
     );
   });
 
