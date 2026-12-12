@@ -5,6 +5,7 @@ import { cerberHome } from "./state.js";
 import { TrustRuleError, parseTrustRule } from "./trust.js";
 
 export const MAX_INTERVAL_MINUTES = 1440;
+const OWNER_REPO = /^[\w.-]+\/[\w.-]+$/;
 
 /**
  * `~/.cerber/config.json` — everything cerber lets you decide, in one file the
@@ -31,12 +32,18 @@ export const DaemonConfigSchema = z.object({
    * Resolved by `autoReviewFor` in core/autoreview.ts.
    */
   autoReviewRepos: z
-    .record(z.string().regex(/^[\w.-]+\/[\w.-]+$/, "expected owner/repo"), z.boolean())
+    .record(z.string(), z.boolean())
     // The match ignores case, so two spellings of one repo would leave the
     // answer to key order — refused, like any other key that can't mean one thing.
     .superRefine((repos, ctx) => {
       const seen = new Map<string, string>();
       for (const key of Object.keys(repos)) {
+        // Checked here, not as the record's key schema: zod 4 reports a bad key only as
+        // "Invalid key in record", which tells the person nothing.
+        if (!OWNER_REPO.test(key)) {
+          ctx.addIssue({ code: "custom", path: [key], message: "expected owner/repo" });
+          continue;
+        }
         const first = seen.get(key.toLowerCase());
         if (first !== undefined) ctx.addIssue({ code: "custom", path: [key], message: `same repo as ${first}` });
         else seen.set(key.toLowerCase(), key);
@@ -88,7 +95,8 @@ export const ConfigSchema = z.object({
         }
       });
     }),
-  daemon: DaemonConfigSchema.default({}),
+  // prefault, not default: zod 4 returns a default as-is, so `{}` would skip the inner defaults.
+  daemon: DaemonConfigSchema.prefault({}),
 });
 export type Config = z.infer<typeof ConfigSchema>;
 
