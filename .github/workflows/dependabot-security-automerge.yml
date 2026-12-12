@@ -31,6 +31,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PR_URL: ${{ github.event.pull_request.html_url }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -87,8 +88,28 @@ jobs:
           echo "::error::No CI checks finished in time (or the repo has no CI to gate on)."
           exit 1
 
-      - name: Approve and enable auto-merge
+      - name: Approve and merge
         if: steps.gate.outputs.ok == 'true'
+        env:
+          SELF: ${{ github.workflow }}
         run: |
           gh pr review --approve "$PR_URL" --body "Security update, no major bump, CI green: auto-merging."
-          gh pr merge --auto --squash "$PR_URL"
+          # --auto fails with "Pull request is in clean/unstable status" when the approval was the
+          # last thing missing (sentry-traced#16): merge now instead, but only when GitHub calls the
+          # PR mergeable at the checked head and every other check has passed.
+          rc=0; out=$(gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL" 2>&1) || rc=$?
+          echo "$out"
+          if [[ $rc -eq 0 ]]; then exit 0; fi
+          if ! grep -qE 'is in (clean|unstable) status' <<<"$out"; then exit 1; fi
+          pr=$(gh pr view "$PR_URL" --json mergeable,mergeStateStatus,headRefOid)
+          if ! jq -e --arg sha "$HEAD_SHA" '.mergeable == "MERGEABLE" and .headRefOid == $sha
+                and (.mergeStateStatus == "CLEAN" or .mergeStateStatus == "UNSTABLE")' <<<"$pr" >/dev/null; then
+            echo "::error::GitHub doesn't call the PR mergeable at $HEAD_SHA ($pr); leaving it for a human."; exit 1
+          fi
+          rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket) || rc=$? # 8: this job is pending
+          if [[ $rc -ne 0 && $rc -ne 8 ]]; then echo "::error::gh pr checks failed ($rc)"; exit 1; fi
+          if ! jq -e --arg self "$SELF" '[.[] | select(.workflow != $self)]
+                | length > 0 and all(.[]; .bucket == "pass" or .bucket == "skipping") and any(.[]; .bucket == "pass")' <<<"$checks" >/dev/null; then
+            echo "::error::Not every other check has passed; leaving the PR for a human."; exit 1
+          fi
+          gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"

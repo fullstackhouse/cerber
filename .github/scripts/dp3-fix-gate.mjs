@@ -2,7 +2,8 @@
 // DP3 fix-PR gate. Contract: docs/security/dependabot-autofix.md (fsh-monorepo).
 // Decides from the PR's diff alone whether a `fix(deps): patch Dependabot security alerts`
 // PR needs no human thought. It never runs code from the PR: it reads file contents through
-// the GitHub API. Exit 0 = safe to auto-merge, 1 = leave it for the Lead, 2 = usage error.
+// the GitHub API. Exit 0 = safe to auto-merge, 1 = leave it for the Lead, 2 = error (usage, or a
+// failed GitHub read: no verdict is printed then).
 //
 //   node dp3-fix-gate.mjs [--agent-verified] <owner/repo> <pr-number> [head-sha]
 //   (head-sha defaults to the PR's head now)
@@ -17,19 +18,23 @@
 // - a package.json differs only inside resolutions / overrides / pnpm.overrides, and every
 //   changed value there is a plain version range (no npm: aliases, git, file:, link:, URLs);
 // - every line a lockfile gains has a shape the gate knows (no comments, explicit YAML keys,
-//   git/file/link/tarball sources);
+//   git/file/link/tarball sources); a changed top-level `overrides:` block in pnpm-lock.yaml must
+//   equal the `pnpm.overrides` of the package.json beside it at the PR head;
 // - every changed lockfile entry downloads the registry's own tarball for its name and version
 //   (npm/yarn v1: the canonical URL on a host the base lockfile already used; yarn berry: an
 //   `npm:` resolution of the same name and version; pnpm: integrity only), so the package
 //   manager's integrity check ties it to that exact release;
 // - no package gains a major version it didn't have (0.x: the minor counts as the major), no
-//   new package name appears, and no package goes down within a major. Exception (yarn berry
+//   new package name appears, and no package goes down within a major (a lower version appears,
+//   or the highest installed version drops; dropping one of several installed copies is not going
+//   down when every range declared on the name is still met). Exception (yarn berry
 //   and package-lock v2+, which record declared ranges and the repo's own manifests): a
 //   transitive package may gain a major or appear when no manifest of the repo names it, every
 //   range declared on it is met by a version in the lockfile, and each new version is asked for
 //   by one of those ranges, i.e. its dependents chose it in their own in-range release.
 import { execFileSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const LOCKFILES = new Set(["yarn.lock", "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json"]);
 const OVERRIDE_PATHS = [["resolutions"], ["overrides"], ["pnpm", "overrides"]];
@@ -117,6 +122,34 @@ const BANNED = /\btarball\b|(?<![\w.-])(git\+|git:|github:|file:|link:|portal:|e
 // aliases, merge keys, tags. Also any non-integrity resolution in pnpm.
 const YAML_TRICKS = /(?<![\w'"])[&*][\w-]|<<|!!|(?<![\w'"])![\w<]/;
 const PNPM_SOURCE = /\b(resolution|repo|commit|type|directory|path)\s*:/;
+
+// pnpm-lock.yaml's top-level `overrides:` block, as pnpm writes it: one `  key: value` line per
+// override. Returns the text without the block, the block's lines, and its parsed map (null when a
+// line has any other shape).
+const yamlScalar = (s) => {
+  let m;
+  if ((m = s.match(/^'((?:[^']|'')*)'$/))) return m[1].replaceAll("''", "'");
+  if ((m = s.match(/^"([^"\\]*)"$/))) return m[1];
+  return /^[^\s'"#&*!|>%{}[\],`]/.test(s) && !/\s#|\s$/.test(s) ? s : null;
+};
+function splitPnpmOverrides(text) {
+  const rest = [];
+  const block = [];
+  let inBlock = false;
+  for (const line of lines(text)) {
+    if (/^\S/.test(line)) inBlock = line === "overrides:";
+    if (inBlock && line !== "overrides:" && line !== "") block.push(line);
+    else if (!inBlock) rest.push(line);
+  }
+  let map = Object.create(null); // a `__proto__` key stays an own key
+  for (const l of block) {
+    const m = l.match(/^ {2}('(?:[^']|'')+'|"[^"\\]+"|[^\s'"][^:]*?): (.+)$/);
+    const [k, v] = m ? [yamlScalar(m[1]), yamlScalar(m[2])] : [];
+    if (k == null || v == null || Object.hasOwn(map, k)) { map = null; break; }
+    map[k] = v;
+  }
+  return { rest: rest.join("\n"), block, map };
+}
 
 function lockKind(file, text) {
   const b = basename(file);
@@ -289,6 +322,7 @@ export function satisfies(range, version) {
 // doesn't say which entries are the repo's own.
 function lockGraph(kind, text) {
   const direct = new Set();
+  const own = []; // [name, range] the repo's own manifests declare
   const entries = [];
   if (kind === "berry") {
     let workspaces = 0;
@@ -307,11 +341,14 @@ function lockGraph(kind, text) {
         if (section === "dependencies" || section === "optionalDependencies") deps[d[1]] = d[2];
         else if (section === "peerDependencies") peers[d[1]] = d[2];
       }
-      if (ws || b.local) { for (const n of [...Object.keys(deps), ...Object.keys(peers)]) direct.add(n); continue; }
+      if (ws || b.local) {
+        for (const [n, r] of [...Object.entries(deps), ...Object.entries(peers)]) { direct.add(n); own.push([n, r]); }
+        continue;
+      }
       const res = b.resolution && parseBerryResolution(b.resolution);
       entries.push({ name: res ? res.name : b.names[0], version: res ? res.version : b.version, deps, peers });
     }
-    return workspaces ? { direct, entries } : null;
+    return workspaces ? { direct, own, entries } : null;
   }
   if (kind === "npm") {
     const pkgs = JSON.parse(text).packages;
@@ -320,13 +357,13 @@ function lockGraph(kind, text) {
       if (e.link) continue;
       if (!key.includes("node_modules/")) {
         for (const sec of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
-          for (const n of Object.keys(e[sec] || {})) direct.add(n);
+          for (const [n, r] of Object.entries(e[sec] || {})) { direct.add(n); own.push([n, r]); }
         }
         continue;
       }
       entries.push({ name: npmName(key), version: e.version, integrity: e.integrity, deps: { ...e.dependencies, ...e.optionalDependencies }, peers: { ...e.peerDependencies } });
     }
-    return { direct, entries };
+    return { direct, own, entries };
   }
   return null;
 }
@@ -373,6 +410,7 @@ function exemptionContext(kind, before, after, opts) {
     }
   }
   // A dependent the PR drops entirely still has its say: its ranges come from the base lockfile.
+  for (const [n, r] of g1.own) add(all, n, r);
   const voters = [...g1.entries, ...g0.entries.filter((e) => !kept.has(e.name))];
   for (const e of voters) {
     for (const [n, r] of Object.entries(e.deps)) { add(all, n, r); if (kept.has(e.name) && reach.has(e.name)) add(asked, n, r); }
@@ -410,6 +448,12 @@ export function checkLockfile(file, before, after, opts = {}) {
   const kind = lockKind(file, after);
   if (kind !== lockKind(file, before)) return [`${file}: lockfile format changed`];
 
+  if (kind === "pnpm") {
+    const ob = splitPnpmOverrides(before);
+    const oa = splitPnpmOverrides(after);
+    if (stable(ob.block) !== stable(oa.block)) problems.push(...checkPnpmOverrides(file, ob, oa, opts.pnpmOverrides?.()));
+    [before, after] = [ob.rest, oa.rest];
+  }
   if (kind !== "npm") {
     for (const l of addedLines(before, after)) {
       if (BANNED.test(l)) { problems.push(`${file}: added line has a non-registry source: ${l.trim()}`); continue; }
@@ -466,6 +510,11 @@ export function checkLockfile(file, before, after, opts = {}) {
     if (ctx.why) { if (!notes.some((n) => n.includes(ctx.why))) notes.push(`${file}: version moves held because ${ctx.why}`); return false; }
     return chosenByDependents(ctx, name, present, added);
   };
+  const stillMet = (name, present) => {
+    ctx ??= exemptionContext(kind, before, after, opts);
+    if (ctx.why) return false;
+    return (ctx.all.get(name) || []).every((r) => [...present].some((v) => satisfies(r, v) === true));
+  };
   const notes = [];
   Object.defineProperty(problems, "notes", { value: notes });
   for (const [name, vs] of b) {
@@ -491,12 +540,35 @@ export function checkLockfile(file, before, after, opts = {}) {
       const sort = (l) => [...l].sort(cmpVer);
       const [oldMin, oldMax] = [sort(was.get(major))[0], sort(was.get(major)).at(-1)];
       const [newMin, newMax] = [sort(list)[0], sort(list).at(-1)];
-      if (cmpVer(newMin, oldMin) < 0 || cmpVer(newMax, oldMax) < 0) {
+      // Down = a version below the old lowest appears, or the highest drops. A drop to a version
+      // already installed is only a copy disappearing, and passes when every range declared on the
+      // name (the repo's own and its dependents') is still met: else a dependent fell back onto an
+      // older copy. Lockfiles without declared ranges (pnpm, yarn v1) keep holding it.
+      const dropped = cmpVer(newMax, oldMax) < 0;
+      if (cmpVer(newMin, oldMin) < 0 || (dropped && !(was.get(major).includes(newMax) && stillMet(name, vs)))) {
         problems.push(`${file}: ${name} goes down (${sort(was.get(major)).join(",")} -> ${sort(list).join(",")})`);
       }
     }
   }
   return problems;
+}
+
+// A changed overrides block is fine only when it is exactly the manifest's pnpm.overrides, which
+// checkManifest holds to plain ranges when the PR changes them.
+function checkPnpmOverrides(file, ob, oa, manifest) {
+  const out = [];
+  for (const l of addedLines(ob.block.join("\n"), oa.block.join("\n"))) {
+    if (BANNED.test(l)) out.push(`${file}: added override has a non-registry source: ${l.trim()}`);
+    else if (YAML_TRICKS.test(l)) out.push(`${file}: added override uses YAML anchors, aliases or tags: ${l.trim()}`);
+  }
+  if (!oa.map) return [...out, `${file}: unrecognised line in the overrides block`];
+  if (!manifest || typeof manifest !== "object") return [...out, `${file}: overrides changed, but the package.json beside it has no pnpm.overrides to match`];
+  for (const [k, v] of Object.entries(oa.map)) {
+    if (!Object.hasOwn(manifest, k)) out.push(`${file}: override ${k} is not in pnpm.overrides`);
+    else if (String(manifest[k]).trim() !== v) out.push(`${file}: override ${k} = ${v} but pnpm.overrides says ${manifest[k]}`);
+  }
+  for (const k of Object.keys(manifest)) if (!Object.hasOwn(oa.map, k)) out.push(`${file}: pnpm.overrides ${k} is missing from the lockfile`);
+  return out;
 }
 
 const getPath = (obj, path) => path.reduce((o, k) => (o == null ? undefined : o[k]), obj);
@@ -537,11 +609,15 @@ export function checkFile(status, file, before, after, opts = {}) {
     if (b === "package.json") return checkManifest(file, before(), after());
     return [`${file}: not a lockfile or package.json`];
   } catch (e) {
+    if (e instanceof GhError) throw e; // no verdict on a partial read
     return [`${file}: could not check (${String(e.message).split("\n")[0]})`];
   }
 }
 
 // ---------- CLI ----------
+// Any failed GitHub read ends the run with an error and no verdict: a verdict on part of the PR
+// would be a guess (nestjs-query#111 got one after a 404).
+export class GhError extends Error {}
 // Published manifests from the public npm registry (a read; nothing is installed or run).
 async function fetchManifests(specs) {
   const out = new Map();
@@ -571,7 +647,13 @@ async function main() {
     console.error("usage: dp3-fix-gate.mjs [--agent-verified] <owner/repo> <pr-number> [head-sha]");
     process.exit(2);
   }
-  const gh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
+  const gh = (args) => {
+    try {
+      return execFileSync("gh", args, { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      throw new GhError(`gh ${args.filter((a) => !a.startsWith("Accept:")).join(" ")} failed: ${String(e.stderr || e.message).trim()}`);
+    }
+  };
   const ghJson = (args) => JSON.parse(gh(args));
   const prInfo = () => ghJson(["api", `repos/${repo}/pulls/${pr}`]);
 
@@ -598,8 +680,24 @@ async function main() {
   };
   // Which names a berry project sends to public npm, from the base branch's .yarnrc.yml files
   // (repo root and the lockfile's directory): any other registry, default or per scope, is private.
-  const yarnrc = (path) => { try { return raw(path, base)(); } catch { return ""; } };
-  const publicNpm = (file) => {
+  // A missing .yarnrc.yml is known from its directory's listing, never from a failed read.
+  const listing = new Map();
+  const exists = (path, ref) => {
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    const key = `${ref}:${dir}`;
+    if (!listing.has(key)) {
+      const url = `repos/${repo}/contents${dir ? `/${encodeURIComponent(dir).replaceAll("%2F", "/")}` : ""}?ref=${ref}`;
+      listing.set(key, new Set(ghJson(["api", url]).map((e) => e.name)));
+    }
+    return listing.get(key).has(basename(path));
+  };
+  const yarnrc = (path) => (exists(path, base) ? raw(path, base)() : "");
+  const rcFor = new Map(); // read only for berry entries the exception asks about
+  const publicNpm = (file) => (name) => {
+    if (!rcFor.has(file)) rcFor.set(file, readRc(file));
+    return rcFor.get(file)(name);
+  };
+  const readRc = (file) => {
     const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/") + 1) : "";
     const rcs = [...new Set([".yarnrc.yml", `${dir}.yarnrc.yml`])].map(yarnrc).join("\n");
     const PUBLIC = /^["']?https:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?["']?$/;
@@ -611,12 +709,17 @@ async function main() {
   };
   // First pass learns which published manifests the version-move exception needs; second decides.
   const need = new Set();
-  for (const [status, file] of files) checkFile(status, file, raw(file, base), raw(file, head), { need });
+  // pnpm-lock.yaml's overrides block must match the pnpm.overrides of the package.json beside it.
+  const pnpmOverrides = (file) => () => {
+    const pj = `${file.slice(0, file.length - basename(file).length)}package.json`;
+    return exists(pj, head) ? JSON.parse(raw(pj, head)()).pnpm?.overrides : undefined;
+  };
+  for (const [status, file] of files) checkFile(status, file, raw(file, base), raw(file, head), { need, pnpmOverrides: pnpmOverrides(file) });
   const manifests = await fetchManifests(need);
   const notes = [];
   const waivable = [];
   for (const [status, file] of files) {
-    const found = checkFile(status, file, raw(file, base), raw(file, head), { manifest: (n, v) => manifests.get(`${n}@${v}`), publicNpm: publicNpm(file) });
+    const found = checkFile(status, file, raw(file, base), raw(file, head), { manifest: (n, v) => manifests.get(`${n}@${v}`), publicNpm: publicNpm(file), pnpmOverrides: pnpmOverrides(file) });
     found.forEach((p, i) => (agentVerified && found.waivable?.has(i) ? waivable : problems).push(p));
     notes.push(...(found.notes || []));
   }
@@ -637,9 +740,11 @@ async function main() {
     : "OK: lockfiles and plain-range overrides only, registry tarballs only, version moves only where dependents chose them");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Compare real paths: under a symlinked dir (macOS /tmp -> /private/tmp) the URL and argv
+// differ, and a silent exit 0 would read as "safe to merge".
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   main().catch((e) => {
-    console.error(e);
+    console.error(e instanceof GhError ? `error: ${e.message}` : e);
     process.exit(2);
   });
 }
