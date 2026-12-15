@@ -233,6 +233,7 @@ left unwritten. Code and tests win when they disagree.
 - State files are user-editable: read defensively, write atomically (tmp+rename)
 - Zero config: ride existing `gh`/`claude` logins, degrade gracefully
 - `pnpm typecheck && pnpm test` must pass before commit
+- Before changing CI (workflows, runners, shards, triggers), read [dev-costs](docs/dev-costs.md); a change adding recurring CI cost states its weekly cost and basis in the PR body.
 - Conventional commits — they drive the release: every green merge to `main`
   runs semantic-release, so `feat:` ships a minor and `fix:` a patch. Never
   hand-bump `version`, and never let anything but CI cut a tag or a release.
