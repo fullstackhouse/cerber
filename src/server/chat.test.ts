@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Mock, beforeEach, describe, expect, it, vi } from "vitest";
 import { Artifact, SCHEMA_VERSION } from "../core/artifact.js";
+import { submitReview } from "../core/gh.js";
 // Type-only: the mock below replaces this module with `runChatTurn` alone, so
 // a value import of the type would ask for an export that isn't there.
 import type { ChatTurnResult } from "../runner/chat.js";
@@ -15,6 +16,12 @@ import { buildApp } from "./index.js";
 vi.mock("../runner/chat.js", () => ({ runChatTurn: vi.fn(), steerChatTurn: vi.fn() }));
 const turn = runChatTurn as Mock;
 const steer = steerChatTurn as Mock;
+// Stubbed so a test can count what reached GitHub as a review.
+vi.mock("../core/gh.js", async (orig) => ({
+  ...(await orig<typeof import("../core/gh.js")>()),
+  submitReview: vi.fn(),
+}));
+const submit = submitReview as Mock;
 
 const home = mkdtempSync(path.join(os.tmpdir(), "cerber-chat-api-"));
 process.env.CERBER_HOME = home;
@@ -111,6 +118,7 @@ beforeEach(async () => {
   await fs.rm(path.join(home, "reviews"), { recursive: true, force: true });
   turn.mockReset();
   steer.mockReset();
+  submit.mockReset();
 });
 
 describe("POST /api/reviews/:key/chat", () => {
@@ -245,6 +253,31 @@ describe("POST /api/reviews/:key/chat", () => {
     const res = await post(`/api/reviews/${KEY}/chat`, { message: "why?" });
     expect(res.status).toBe(202);
     expect((await res.json()).pendingChat.error).toBeNull();
+  });
+});
+
+describe("a send that lands while a turn is being answered", () => {
+  it("stays sent when the turn lands, so the same review cannot be posted twice", async () => {
+    // Send does not wait for a turn, and the turn's own copy of the row
+    // predates the send. Folding that copy back must not undo the record.
+    await write(artifact());
+    const { settle } = deferred();
+    submit.mockResolvedValue({ url: "https://github.com/acme/widgets/pull/42#pullrequestreview-1" });
+    await post(`/api/reviews/${KEY}/chat`, { message: "why?" });
+
+    const first = await post(`/api/reviews/${KEY}/send`, { event: "COMMENT", confirm: true });
+    expect(first.status).toBe(200);
+
+    settle({ artifact: artifact({ summary: "What I actually verified." }), applied: [], refused: [] });
+    await until((a) => a.pendingChat === null);
+    const landed = await read();
+    expect(landed.status).toBe("sent");
+    expect(landed.sent?.url).toBe("https://github.com/acme/widgets/pull/42#pullrequestreview-1");
+    expect(landed.calibration?.sentEvent).toBe("COMMENT");
+
+    const second = await post(`/api/reviews/${KEY}/send`, { event: "COMMENT", confirm: true });
+    expect(second.status).toBe(409);
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 });
 
