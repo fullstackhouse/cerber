@@ -197,6 +197,12 @@ describe("buildReviewPayload", () => {
       expect(bodyOf(quoted).startsWith(`${quoted}\n\n## Additional notes`)).toBe(true);
       expect(bodyOf(`${story}\n\n${quoted}`)).toContain(`<summary>What this PR does</summary>\n\n${story}\n\n${quoted}\n\n</details>`);
     });
+
+    it("keeps the risks open after a code block that quotes another fence", () => {
+      const nested = "```md\n```js\nx\n```";
+      const risks = "### ⚠️ Worth knowing\n\nOld rows stay empty.";
+      expect(bodyOf(`${story}\n\n${nested}\n\n${risks}`).startsWith(`${risks}\n\n## Additional notes`)).toBe(true);
+    });
   });
 
   it("anchors the review to the reviewed head commit", () => {

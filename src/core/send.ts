@@ -82,7 +82,7 @@ const collapsed = (title: string, content: string) =>
 function splitSummary(summary: string): { open: string; collapsed: string } {
   // A `### ` quoted inside a code block is no section, and cutting there would
   // leave the fence open. Blanked at equal length, so the offsets still fit.
-  const headings = summary.replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*?(?:^ {0,3}\1.*$|$(?![\s\S]))/gm, (block) => " ".repeat(block.length));
+  const headings = summary.replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|$(?![\s\S]))/gm, (block) => " ".repeat(block.length));
   const first = headings.search(/^### /m);
   if (first < 0) return { open: summary.trim(), collapsed: "" };
   const risk = headings.search(/^### ⚠/m);
