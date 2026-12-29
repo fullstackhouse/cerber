@@ -68,6 +68,31 @@ function graded(c: Comment): string {
   return withGrade(c.body, c.severity);
 }
 
+const collapsed = (title: string, content: string) =>
+  `<details><summary>${title}</summary>\n\n${content.trim()}\n\n</details>`;
+
+/**
+ * What of the summary stays open on GitHub, and what is collapsed.
+ *
+ * The PR carries its own description, so the sections retelling it are one
+ * click away there. Anything before the first section stays open — that is
+ * where a `> [!WARNING]` step sits — and so does ⚠️, which closes the summary.
+ * A summary with no sections is already short and stays as it is.
+ */
+function splitSummary(summary: string): { open: string; collapsed: string } {
+  // A `### ` quoted inside a code block is no section, and cutting there would
+  // leave the fence open. Blanked at equal length, so the offsets still fit.
+  const headings = summary.replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*?(?:^ {0,3}\1.*$|$(?![\s\S]))/gm, (block) => " ".repeat(block.length));
+  const first = headings.search(/^### /m);
+  if (first < 0) return { open: summary.trim(), collapsed: "" };
+  const risk = headings.search(/^### ⚠/m);
+  const end = risk < 0 ? summary.length : risk;
+  return {
+    open: [summary.slice(0, first).trim(), summary.slice(end).trim()].filter(Boolean).join("\n\n"),
+    collapsed: summary.slice(first, end).trim(),
+  };
+}
+
 /**
  * Build the GitHub review payload from an artifact.
  * Includes every comment that is not dropped, except the ones somebody else
@@ -104,15 +129,8 @@ export function buildReviewPayload(artifact: Artifact, event: ReviewEvent): Revi
   }
 
   const parts: string[] = [];
-  if (artifact.summary) {
-    parts.push("## Summary", "", artifact.summary);
-  }
-  if (artifact.chapters.length > 0) {
-    parts.push("", "## Walkthrough", "");
-    for (const ch of artifact.chapters) {
-      parts.push(`**${ch.title}**`, "", ch.explanation, "");
-    }
-  }
+  const summary = splitSummary(artifact.summary);
+  if (summary.open) parts.push(summary.open);
   if (folded.length > 0) {
     parts.push("", "## Additional notes", "");
     for (const c of folded) {
@@ -121,6 +139,11 @@ export function buildReviewPayload(artifact: Artifact, event: ReviewEvent): Revi
       const at = c.line != null ? `:${c.drifted ? `~${c.line}` : c.line}` : "";
       parts.push(`- \`${c.path}${at}\` — ${graded(c)}`);
     }
+  }
+  if (summary.collapsed) parts.push("", collapsed("What this PR does", summary.collapsed));
+  if (artifact.chapters.length > 0) {
+    const chapters = artifact.chapters.map((ch) => `**${ch.title}**\n\n${ch.explanation}`);
+    parts.push("", collapsed("Walkthrough", chapters.join("\n\n")));
   }
   parts.push("", "---", "_Reviewed with [cerber](https://github.com/fullstackhouse/cerber) 🐕 — drafted by AI, sent by a human._");
 

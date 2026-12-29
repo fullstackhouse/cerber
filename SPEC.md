@@ -1580,9 +1580,13 @@ Payload construction (pure, previewable without side effects):
   diff — and **folded**, which land in the review body under
   `## Additional notes` as `path:line` bullets (`:~line` marks a drifted
   anchor). Inline comments always post on the `RIGHT` side.
-- The body is `## Summary`, then `## Walkthrough` (chapter titles and
-  explanations), then the folded notes, then a fixed footer crediting cerber:
-  "drafted by AI, sent by a human."
+- The body opens with what the author must act on: the summary's text before
+  its first `###` section (where a `> [!WARNING]` alert sits), its ⚠️ section,
+  then the folded notes. The PR carries its own description, so the summary's
+  other sections follow collapsed under "What this PR does", and the chapter
+  titles and explanations collapsed under "Walkthrough". A summary without
+  sections stays open. A fixed footer credits cerber: "drafted by AI, sent by a
+  human."
 - **Unless the user wrote one.** A non-null `bodyOverride` replaces the
   composed body outright — footer and folded notes included. Half-honouring it
   (keeping a footer they deleted, re-appending notes they cut) would post
