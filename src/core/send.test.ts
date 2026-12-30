@@ -95,8 +95,7 @@ describe("buildReviewPayload", () => {
     expect(payload.body).toContain("bad line");
     expect(payload.body).toContain("file-level");
     expect(payload.body).not.toContain("dropped!");
-    expect(payload.body).toContain("## Summary");
-    expect(payload.body).toContain("## Walkthrough");
+    expect(payload.body).toContain("<summary>Walkthrough</summary>");
     expect(payload.body).toContain("cerber");
   });
 
@@ -144,7 +143,7 @@ describe("buildReviewPayload", () => {
     // posts, and a body that opens on an indented line is a markdown code
     // block — trimming it would silently repaint it as a paragraph.
     expect(payload.body).toBe("Looks good to me. I ran the migration locally.\n");
-    expect(payload.body).not.toContain("## Summary");
+    expect(payload.body).not.toContain("<details>");
     expect(payload.body).not.toContain("cerber");
     // Inline comments are a separate half of the payload and still post, and
     // the cockpit still needs to know which comments had no line to land on.
@@ -159,7 +158,51 @@ describe("buildReviewPayload", () => {
 
   it("composes the body again once the override is cleared", () => {
     const payload = buildReviewPayload(makeArtifact({ bodyOverride: null }), "COMMENT");
-    expect(payload.body).toContain("## Summary");
+    expect(payload.body).toContain(makeArtifact().summary);
+  });
+
+  describe("collapsing what the PR already says about itself", () => {
+    const bodyOf = (summary: string) =>
+      buildReviewPayload(makeArtifact({
+        summary,
+        comments: [
+          { id: "1", path: "src/a.ts", line: null, body: "file-level", chapterId: null, severity: null, origin: "ai", status: "draft", editedByUser: false, fromChat: false, originalLine: null, drifted: false, alreadyRaised: null },
+        ],
+      }), "COMMENT").body;
+    const story = "### 🎯 The problem\n\nIt broke.\n\n### 🔧 The fix\n\nIt no longer does.";
+    const folded = `<details><summary>What this PR does</summary>\n\n${story}\n\n</details>`;
+
+    it("leads with the warning and the risks, then the notes, and collapses the story", () => {
+      const warning = "> [!WARNING]\n> **Run the backfill first.**";
+      const risks = "### ⚠️ Worth knowing\n\nOld rows stay empty.";
+      const body = bodyOf(`${warning}\n\n${story}\n\n${risks}`);
+      const order = [warning, risks, "## Additional notes", folded, "<summary>Walkthrough</summary>", "Reviewed with"].map((part) => body.indexOf(part));
+      expect(order).not.toContain(-1);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+    });
+
+    it("opens on the notes when the summary has nothing to act on", () => {
+      expect(bodyOf(story).startsWith("## Additional notes")).toBe(true);
+      expect(bodyOf(story)).toContain(folded);
+    });
+
+    it("leaves a short summary without sections open", () => {
+      const body = bodyOf("Bumps one dependency.");
+      expect(body.startsWith("Bumps one dependency.\n\n## Additional notes")).toBe(true);
+      expect(body).not.toContain("What this PR does");
+    });
+
+    it("never cuts inside a code block that quotes a heading", () => {
+      const quoted = "The template gains a section:\n\n```md\n### Usage\n\n### ⚠️ Risks\n```\n\nNothing else moves.";
+      expect(bodyOf(quoted).startsWith(`${quoted}\n\n## Additional notes`)).toBe(true);
+      expect(bodyOf(`${story}\n\n${quoted}`)).toContain(`<summary>What this PR does</summary>\n\n${story}\n\n${quoted}\n\n</details>`);
+    });
+
+    it("keeps the risks open after a code block that quotes another fence", () => {
+      const nested = "```md\n```js\nx\n```";
+      const risks = "### ⚠️ Worth knowing\n\nOld rows stay empty.";
+      expect(bodyOf(`${story}\n\n${nested}\n\n${risks}`).startsWith(`${risks}\n\n## Additional notes`)).toBe(true);
+    });
   });
 
   it("anchors the review to the reviewed head commit", () => {

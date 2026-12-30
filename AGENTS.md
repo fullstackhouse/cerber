@@ -304,8 +304,9 @@ left unwritten. Code and tests win when they disagree.
   the review approves. The summary is cerber's own reading of the PR, not
   something to hand-edit; the body that posts is the thing worth editing.
 - Don't let what posts drift from what the cockpit shows without saying so.
-  The GitHub body is composed from the draft (summary, walkthrough, the
-  comments that can't post inline, footer). The one exception is a body the
+  The GitHub body is composed from the draft (summary, the comments that can't
+  post inline, walkthrough, footer; the PR's story and the walkthrough post
+  collapsed, `splitSummary` in `core/send.ts`). The one exception is a body the
   user wrote by hand in the send panel (`bodyOverride`) — it replaces the
   composed one outright, footer included, and every line of that panel that
   describes the payload has to say which of the two is about to post.
